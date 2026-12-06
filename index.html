@@ -663,11 +663,15 @@ async function noteMenu(){
   else if(ch==='drive')window.open(`https://drive.google.com/file/d/${cur.id}/view`,'_blank');
 }
 async function settingsMenu(){
-  const ch=await choose('Impostazioni',`Vault: ${S.vaultName||'—'}${S.email?' · '+S.email:''}`,[
+  const ch=await choose('Impostazioni',`Vault: ${S.vaultName||'—'}${S.email?' · '+S.email:''}${S.exportAt?' · ultimo export AI: '+new Date(S.exportAt).toLocaleString('it-IT',{dateStyle:'short',timeStyle:'short'}):''}`,[
+    {v:'ai',t:S.exportDocs?.length?'Aggiorna export per AI (Google Doc)':'Esporta per AI (Google Doc)'},
+    {v:'aiauto',t:`Aggiorna l'export a ogni Sincronizza: ${S.exportAuto?'sì':'no'}`},
     {v:'dl',t:'Scarica tutte le note (offline + ricerca completa)'},{v:'idx',t:'Rileggi la struttura del vault'},
     {v:'daily',t:`Cartella note giornaliere: ${S.dailyFolder||'(radice)'}`},{v:'vault',t:'Cambia cartella vault'},
     {v:'client',t:'Modifica Client ID Google'},{v:'out',t:'Esci e cancella i dati locali',danger:true}]);
-  if(ch==='dl')downloadAll();
+  if(ch==='ai')exportForAI(false);
+  else if(ch==='aiauto'){S.exportAuto=!S.exportAuto;toast(S.exportAuto?'L\'export si aggiornerà a ogni Sincronizza (solo se le note sono cambiate)':'Aggiornamento automatico disattivato',3500)}
+  else if(ch==='dl')downloadAll();
   else if(ch==='idx'){toast('Lettura del vault…');refreshIndex().then(()=>toast('Struttura aggiornata')).catch(errToast)}
   else if(ch==='daily'){const p=await ask('Cartella per le note giornaliere (percorso nel vault, vuoto = radice)',S.dailyFolder||'','es. Diario');if(p!==null){S.dailyFolder=(p||'').trim();toast(S.dailyFolder&&!folderByPath(S.dailyFolder)?'Cartella non trovata: userò la radice':'Salvato')}}
   else if(ch==='vault'){if(await anyDirty())return toast('Ci sono modifiche non ancora sincronizzate: attendi o sincronizza prima.');showSetup('vault')}
@@ -680,12 +684,13 @@ async function settingsMenu(){
 const anyDirty=async()=>(await db.all('content')).some(c=>c.dirty);
 // scarica solo le note mancanti o cambiate su Drive (quelle già aggiornate non generano traffico)
 async function downloadAll(quiet){
+  const silent=quiet==='silent';
   const cache=new Map((await db.all('content')).map(c=>[c.id,c]));
   const need=Object.values(IDX).filter(isNote).filter(f=>{const c=cache.get(f.id);return !c||(!c.dirty&&c.base!==f.modifiedTime)});
-  if(!need.length){toast(quiet?'Tutto sincronizzato':'Tutte le note sono già scaricate e aggiornate');return 0}
-  let done=0;const q=[...need];if(!quiet)toast(`Scarico ${need.length} note…`,1500);
+  if(!need.length){if(!silent)toast(quiet?'Tutto sincronizzato':'Tutte le note sono già scaricate e aggiornate');return 0}
+  let done=0;const q=[...need];if(!quiet||silent)toast(`Scarico ${need.length} note…`,1500);
   const w=async()=>{while(q.length){const f=q.shift();try{await getText(f.id)}catch(e){if(e instanceof Soft){q.length=0;throw e}}done++;if(done%5===0)$('#status').textContent=`${done}/${need.length}`}};
-  try{await Promise.all([w(),w(),w(),w()]);setStatus('saved');toast(`Scaricate ${done} note nuove o modificate`)}catch(e){errToast(e)}
+  try{await Promise.all([w(),w(),w(),w()]);setStatus('saved');if(!silent)toast(`Scaricate ${done} note nuove o modificate`)}catch(e){if(silent)throw e;errToast(e)}
   if(!$('#graph').hidden)graphRebuild();
   return done;
 }
@@ -777,7 +782,8 @@ $('#bSync').onclick=async()=>{
   if(!navigator.onLine)return toast('Sei offline');
   setStatus('syncing');await syncAll();
   try{await refreshIndex();await downloadAll(true)}catch(e){errToast(e)}
-  if(cur.id)checkRemote(cur.id).catch(()=>{})};
+  if(cur.id)checkRemote(cur.id).catch(()=>{});
+  if(S.exportAuto&&S.exportDocs?.length)exportForAI(true)};
 $('#bGraph').onclick=()=>{closeDrawer();location.hash='#/g'};
 $('#status').onclick=()=>{if($('#status').dataset.s==='login'){localStorage.removeItem('vault.authFail');beforeRedirect().then(()=>startAuth(false))}else syncAll()};
 $('#q').addEventListener('input',()=>{clearTimeout(searchT);searchT=setTimeout(doSearch,150)});
@@ -817,6 +823,64 @@ document.addEventListener('visibilitychange',()=>{
   else{syncAll();if(cur.id)checkRemote(cur.id).catch(()=>{});if(Date.now()-(+localStorage.getItem('vault.indexedAt')||0)>5*60000)refreshIndex().catch(()=>{})}});
 document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='e'&&document.activeElement!==ed){e.preventDefault();toggleMode()}});
 setInterval(()=>{if(navigator.onLine)syncAll()},30000);
+
+/* ============ Export per AI (Google Doc leggibili da Claude, Gemini, ChatGPT, NotebookLM) ============ */
+const GDOC='application/vnd.google-apps.document',EXPORT_MAX=800000; // i Google Doc reggono ~1M caratteri
+const hashStr=s=>{let h=5381;for(let i=0;i<s.length;i++)h=(h*33^s.charCodeAt(i))>>>0;return h.toString(36)};
+function multipart(meta,text){const b='vault'+Math.random().toString(36).slice(2);
+  return{b,body:`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${b}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${text}\r\n--${b}--`}}
+async function uploadDoc(name,parent,text,id){
+  if(id){let ok=false;
+    try{const m=await api(`${D}/${id}?fields=id,trashed,mimeType`);ok=!m.trashed&&m.mimeType===GDOC}catch(e){if(e instanceof Soft)throw e}
+    if(ok){try{const {b,body}=multipart({name},text);
+      return await api(`${U}/${id}?uploadType=multipart&fields=id`,{method:'PATCH',headers:{'Content-Type':'multipart/related; boundary='+b},body})}
+      catch(e){if(e instanceof Soft)throw e;api(`${D}/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:true})}).catch(()=>{})}}}
+  const {b,body}=multipart({name,parents:[parent],mimeType:GDOC},text);
+  return api(`${U}?uploadType=multipart&fields=id`,{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body});
+}
+async function exportFolder(){
+  if(S.exportFolder){try{const f=await api(`${D}/${S.exportFolder}?fields=id,trashed`);if(!f.trashed)return f.id}catch(e){if(e instanceof Soft)throw e}}
+  const f=await api(`${D}?fields=id`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:`${S.vaultName||'Vault'} – export per AI`,mimeType:FOLDER,parents:['root']})});
+  S.exportFolder=f.id;S.exportDocs=[];return f.id;
+}
+function buildExport(notes,cmap){
+  const v=S.vaultName||'Vault',when=new Date().toLocaleString('it-IT',{dateStyle:'long',timeStyle:'short'});
+  const head=`VAULT «${v}» – EXPORT PER AI\nAggiornato il ${when} · ${notes.length} note\n\n`+
+    `Questo documento contiene il testo completo delle note del vault Obsidian «${v}».\n`+
+    `Ogni nota inizia con una riga "### NOTA: percorso/titolo", seguita da cartella e data di ultima modifica, poi dal testo originale in Markdown.\n`+
+    `I link [[Titolo]] rimandano ad altre note con quel titolo; i #tag sono etichette tematiche; "- [ ]" e "- [x]" sono attività aperte e completate.\n\n`+
+    `INDICE DELLE NOTE\n${notes.map(f=>'- '+baseName(pathOf(f))).join('\n')}\n`;
+  const blocks=notes.map(f=>{let t=(cmap.get(f.id)||'').trim();if(t.length>EXPORT_MAX-2000)t=t.slice(0,EXPORT_MAX-2000)+'\n[…nota troncata nell\'export…]';
+    return `\n\n==============================\n### NOTA: ${baseName(pathOf(f))}\nCartella: ${folderPath(f)||'(radice)'} · Ultima modifica: ${new Date(f.modifiedTime).toLocaleDateString('it-IT')}\n\n${t||'(nota vuota)'}\n`});
+  const parts=[];let cur=head;
+  for(const b of blocks){if(cur.length+b.length>EXPORT_MAX){parts.push(cur);cur=`VAULT «${v}» – EXPORT PER AI (continua) · aggiornato il ${when}\n`}cur+=b}
+  parts.push(cur);return parts;
+}
+let exporting=false;
+async function exportForAI(auto){
+  if(exporting)return;exporting=true;
+  try{
+    if(!navigator.onLine)throw new Soft('offline');
+    if(!auto)toast('Preparo l\'export per AI…',2500);
+    await syncAll();await downloadAll('silent');
+    const notes=Object.values(IDX).filter(isNote).sort((a,b)=>coll.compare(pathOf(a),pathOf(b)));
+    const sig=hashStr(notes.map(f=>f.id+f.name+f.modifiedTime).join('|'));
+    if(auto&&sig===S.exportSig)return;
+    const cmap=new Map((await db.all('content')).map(c=>[c.id,c.text]));
+    const parts=buildExport(notes,cmap),folder=await exportFolder(),old=S.exportDocs||[],ids=[];
+    for(let i=0;i<parts.length;i++){
+      const name=parts.length>1?`${S.vaultName} – per AI (${i+1} di ${parts.length})`:`${S.vaultName} – per AI`;
+      $('#status').textContent=`AI ${i+1}/${parts.length}`;
+      ids.push((await uploadDoc(name,folder,parts[i],old[i])).id)}
+    for(const id of old.slice(parts.length))if(!ids.includes(id))api(`${D}/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:true})}).catch(()=>{});
+    S.exportDocs=ids;S.exportSig=sig;S.exportAt=Date.now();setStatus('saved');
+    if(auto){toast('Export per AI aggiornato');return}
+    const ch=await choose('Export per AI pronto',`${notes.length} note in ${parts.length} Google Doc, nella cartella «${S.vaultName} – export per AI» del tuo Drive. Ogni nuovo export aggiorna gli stessi documenti.`,[{v:'open',t:'Apri il documento'},{v:'folder',t:'Apri la cartella in Drive'}]);
+    if(ch==='open')window.open(`https://docs.google.com/document/d/${ids[0]}/edit`,'_blank');
+    else if(ch==='folder')window.open(`https://drive.google.com/drive/folders/${folder}`,'_blank');
+  }catch(e){if(!auto)errToast(e)}
+  finally{exporting=false}
+}
 
 /* ============ Grafo ============ */
 const G={full:null,nodes:[],links:[],adj:[],focus:null,local:false,depth:1,orphans:true,scale:1,tx:0,ty:0,alpha:0,sel:null,raf:0,dirty:true,pos:new Map(),ptr:new Map(),drag:null,pan:null,pinch:null};
